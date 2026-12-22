@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 import tkinter as tk
 from pathlib import Path
@@ -32,19 +33,46 @@ FILE_TYPES = [
     ("所有文件", "*.*"),
 ]
 
+TAB_TITLE_MAX = 24
+
+
+class Tab:
+    """一个选项卡：独立的 Text 控件、编辑器状态与顶部标签。"""
+
+    def __init__(self) -> None:
+        self.path: Path | None = None
+        self.encoding = "utf-8"
+        self.eol = "\n"
+        self.dirty = False
+        self.title = "未命名"
+        self.hover = False
+        self.close_hover = False
+        # Tk 控件在 _new_tab 中创建
+        self.frame: tk.Frame
+        self.text: tk.Text
+        self.gutter: tk.Canvas
+        self.vbar: tk.Scrollbar
+        self.hbar_holder: tk.Frame
+        self.hbar: tk.Scrollbar
+        self.wrap: tk.Frame
+        self.tab_frame: tk.Frame
+        self.strip: tk.Frame
+        self.row: tk.Frame
+        self.lbl: tk.Label
+        self.close: tk.Label
+
 
 class EditorApp:
-    def __init__(self, root: tk.Tk, initial_path: str | None = None):
+    def __init__(self, root: tk.Tk, initial_path: str | list[str] | None = None):
         self.root = root
         self.cfg = settings_mod.load()
         dark_start = self.cfg["theme"] == "dark"
         self.theme = THEMES["dark" if dark_start else "light"]
         self.dark = dark_start
 
-        self.current_path: Path | None = None
-        self.encoding = "utf-8"
-        self.eol = "\n"
-        self.dirty = False
+        self.tabs: list[Tab] = []
+        self._active = -1
+        self._untitled_seq = 0
         self._find_dialog: FindDialog | None = None
         self._buttons: list[tk.Button] = []
         self._dividers: list[tk.Frame] = []
@@ -97,6 +125,7 @@ class EditorApp:
 
         self._build_menu()
         self._build_toolbar()
+        self._build_tabbar()
         self._build_status()
         self._build_editor()
         self._bind_keys()
@@ -106,11 +135,94 @@ class EditorApp:
         root.protocol("WM_DELETE_WINDOW", self.on_close)
 
         # ---- 初始内容 ------------------------------------------------------
-        if initial_path and Path(initial_path).is_file():
-            self.load_path(initial_path)
+        if isinstance(initial_path, (list, tuple)):
+            initial_paths = [str(p) for p in initial_path if p and Path(p).is_file()]
+        elif initial_path and Path(initial_path).is_file():
+            initial_paths = [str(initial_path)]
+        else:
+            initial_paths = []
+        if initial_paths:
+            self.open_paths(initial_paths)
         else:
             self._set_content("")
         self.text.focus_set()
+
+    # ------------------------------------------------------------------ 当前选项卡属性
+    @property
+    def active_tab(self) -> Tab | None:
+        if 0 <= self._active < len(self.tabs):
+            return self.tabs[self._active]
+        return None
+
+    @property
+    def text(self) -> tk.Text:
+        return self.active_tab.text
+
+    @property
+    def gutter(self) -> tk.Canvas:
+        return self.active_tab.gutter
+
+    @property
+    def vbar(self) -> tk.Scrollbar:
+        return self.active_tab.vbar
+
+    @property
+    def hbar(self) -> tk.Scrollbar:
+        return self.active_tab.hbar
+
+    @property
+    def hbar_holder(self) -> tk.Frame:
+        return self.active_tab.hbar_holder
+
+    @property
+    def current_path(self) -> Path | None:
+        tab = self.active_tab
+        return tab.path if tab is not None else None
+
+    @current_path.setter
+    def current_path(self, value) -> None:
+        tab = self.active_tab
+        if tab is None:
+            return
+        tab.path = Path(value) if value is not None else None
+        self._refresh_tab_header(tab)
+        self._update_title()
+
+    @property
+    def encoding(self) -> str:
+        tab = self.active_tab
+        return tab.encoding if tab is not None else "utf-8"
+
+    @encoding.setter
+    def encoding(self, value: str) -> None:
+        tab = self.active_tab
+        if tab is not None:
+            tab.encoding = value
+
+    @property
+    def eol(self) -> str:
+        tab = self.active_tab
+        return tab.eol if tab is not None else "\n"
+
+    @eol.setter
+    def eol(self, value: str) -> None:
+        tab = self.active_tab
+        if tab is not None:
+            tab.eol = value
+
+    @property
+    def dirty(self) -> bool:
+        tab = self.active_tab
+        return tab.dirty if tab is not None else False
+
+    @dirty.setter
+    def dirty(self, value: bool) -> None:
+        tab = self.active_tab
+        if tab is None:
+            return
+        tab.dirty = bool(value)
+        self._refresh_tab_header(tab)
+        self._update_title()
 
     # ------------------------------------------------------------------ 构建
     def _build_menu(self) -> None:
@@ -126,6 +238,8 @@ class EditorApp:
         m_file.add_separator()
         m_file.add_command(label="保存", accelerator="Ctrl+S", command=self.save)
         m_file.add_command(label="另存为…", accelerator="Ctrl+Shift+S", command=self.save_as)
+        m_file.add_separator()
+        m_file.add_command(label="关闭选项卡", accelerator="Ctrl+W", command=self.close_current_tab)
         m_file.add_separator()
         m_file.add_command(label="退出", accelerator="Alt+F4", command=self.on_close)
         menubar.add_cascade(label="文件", menu=m_file)
@@ -155,6 +269,9 @@ class EditorApp:
         m_view.add_command(label="放大", accelerator="Ctrl+=", command=lambda: self.zoom(1))
         m_view.add_command(label="缩小", accelerator="Ctrl+-", command=lambda: self.zoom(-1))
         m_view.add_command(label="还原字号", accelerator="Ctrl+0", command=self.zoom_reset)
+        m_view.add_separator()
+        m_view.add_command(label="下一个选项卡", accelerator="Ctrl+Tab", command=lambda: self.cycle_tab(1))
+        m_view.add_command(label="上一个选项卡", accelerator="Ctrl+Shift+Tab", command=lambda: self.cycle_tab(-1))
         menubar.add_cascade(label="视图", menu=m_view)
 
         m_help = tk.Menu(menubar, tearoff=0, font=self.ui_font)
@@ -205,6 +322,11 @@ class EditorApp:
                 btn.pack(side="left", padx=1)
                 self._buttons.append(btn)
 
+    def _build_tabbar(self) -> None:
+        bar = tk.Frame(self.root, bg=self.theme["tabbar_bg"], padx=6, pady=0)
+        bar.pack(side="top", fill="x")
+        self.tabbar = bar
+
     def _build_status(self) -> None:
         bar = tk.Frame(self.root, bg=self.theme["status_bg"], padx=14, pady=5)
         bar.pack(side="bottom", fill="x")
@@ -224,13 +346,33 @@ class EditorApp:
         self.lbl_enc = label(side="right")
 
     def _build_editor(self) -> None:
-        t = self.theme
-        frame = tk.Frame(self.root, bg=t["editor_bg"])
+        frame = tk.Frame(self.root, bg=self.theme["editor_bg"])
         frame.pack(side="top", fill="both", expand=True)
         self.editor_frame = frame
+        self._new_tab(activate=True)
 
-        self.text = tk.Text(
-            frame,
+    # ------------------------------------------------------------------ 选项卡
+    def _next_untitled_name(self) -> str:
+        self._untitled_seq += 1
+        return "未命名" if self._untitled_seq == 1 else f"未命名 {self._untitled_seq}"
+
+    def _tab_name(self, tab: Tab) -> str:
+        return tab.path.name if tab.path is not None else tab.title
+
+    def _tab_label(self, tab: Tab) -> str:
+        name = self._tab_name(tab)
+        if len(name) > TAB_TITLE_MAX:
+            name = name[: TAB_TITLE_MAX - 1] + "…"
+        return ("● " if tab.dirty else "") + name
+
+    def _new_tab(self, activate: bool = True, title: str | None = None) -> Tab:
+        t = self.theme
+        tab = Tab()
+        tab.title = title or self._next_untitled_name()
+
+        tab.frame = tk.Frame(self.editor_frame, bg=t["editor_bg"])
+        tab.text = tk.Text(
+            tab.frame,
             wrap="word" if self.wrap else "none",
             undo=True,
             autoseparators=True,
@@ -247,48 +389,245 @@ class EditorApp:
             selectborderwidth=0,
             exportselection=False,
         )
-        self.gutter = tk.Canvas(frame, width=52, highlightthickness=0, bd=0, bg=t["gutter_bg"])
-        self.vbar = tk.Scrollbar(
-            frame,
+        tab.gutter = tk.Canvas(tab.frame, width=52, highlightthickness=0, bd=0, bg=t["gutter_bg"])
+        tab.vbar = tk.Scrollbar(
+            tab.frame,
             orient="vertical",
-            command=self.text.yview,
+            command=tab.text.yview,
             width=13,
             bd=0,
             relief="flat",
             highlightthickness=0,
             elementborderwidth=0,
         )
-        self.hbar_holder = tk.Frame(frame, bg=t["editor_bg"])
-        self.hbar = tk.Scrollbar(
-            self.hbar_holder,
+        tab.hbar_holder = tk.Frame(tab.frame, bg=t["editor_bg"])
+        tab.hbar = tk.Scrollbar(
+            tab.hbar_holder,
             orient="horizontal",
-            command=self.text.xview,
+            command=tab.text.xview,
             width=13,
             bd=0,
             relief="flat",
             highlightthickness=0,
             elementborderwidth=0,
         )
-        self.hbar.pack(fill="x")
+        tab.hbar.pack(fill="x")
+        tab.text.configure(
+            yscrollcommand=lambda first, last, tb=tab: self._on_yscroll_tab(tb, first, last),
+            xscrollcommand=tab.hbar.set,
+        )
+        if self.show_line_numbers:
+            tab.gutter.pack(side="left", fill="y")
+        tab.vbar.pack(side="right", fill="y")
+        tab.hbar_holder.pack(side="bottom", fill="x")
+        tab.text.pack(side="left", fill="both", expand=True)
+        tab.text.tag_configure("curline")
+        tab.text.tag_lower("curline")
 
-        self.text.configure(yscrollcommand=self._on_yscroll, xscrollcommand=self.hbar.set)
+        tab.text.bind("<<Modified>>", lambda _e, tb=tab: self._on_modified_tab(tb))
+        tab.text.bind("<KeyRelease>", lambda _e, tb=tab: self._on_cursor_move_tab(tb))
+        tab.text.bind("<ButtonRelease-1>", lambda _e, tb=tab: self._on_cursor_move_tab(tb))
+        tab.text.bind(
+            "<Configure>",
+            lambda _e, tb=tab: self._schedule_gutter() if tb is self.active_tab else None,
+        )
+        tab.text.bind("<Control-MouseWheel>", self._on_ctrl_wheel)
+        tab.text.bind("<Control-Button-4>", lambda _e: self._wheel_zoom(1))
+        tab.text.bind("<Control-Button-5>", lambda _e: self._wheel_zoom(-1))
+        tab.gutter.bind("<Button-1>", lambda e, tb=tab: self._on_gutter_click_tab(tb, e))
 
-        self.gutter.pack(side="left", fill="y")
-        self.vbar.pack(side="right", fill="y")
-        self.hbar_holder.pack(side="bottom", fill="x")
-        self.text.pack(side="left", fill="both", expand=True)
+        # 顶部的选项卡标签
+        tab.wrap = tk.Frame(self.tabbar, bg=t["tabbar_bg"])
+        tab.wrap.pack(side="left", padx=(0, 2), pady=(5, 0))
+        tab.tab_frame = tk.Frame(tab.wrap, bg=t["tab_bg"])
+        tab.tab_frame.pack(fill="both")
+        tab.strip = tk.Frame(tab.tab_frame, height=2, bg=t["tabbar_bg"])
+        tab.strip.pack(side="top", fill="x")
+        tab.row = tk.Frame(tab.tab_frame, bg=t["tab_bg"])
+        tab.row.pack(side="top", fill="x")
+        tab.lbl = tk.Label(
+            tab.row,
+            text=self._tab_label(tab),
+            bg=t["tab_bg"],
+            fg=t["tab_fg"],
+            font=self.ui_font,
+            padx=8,
+            pady=5,
+            cursor="hand2",
+        )
+        tab.lbl.pack(side="left")
+        tab.close = tk.Label(
+            tab.row,
+            text="×",
+            bg=t["tab_bg"],
+            fg=t["tab_close_fg"],
+            font=self.ui_font,
+            padx=6,
+            pady=5,
+            cursor="hand2",
+        )
+        tab.close.pack(side="left")
+        for w in (tab.wrap, tab.tab_frame, tab.strip, tab.row, tab.lbl):
+            w.bind("<Button-1>", lambda _e, tb=tab: self._on_tab_click(tb))
+            w.bind("<Button-2>", lambda _e, tb=tab: self._close_tab_click(tb))
+            w.bind("<Enter>", lambda _e, tb=tab: self._set_tab_hover(tb, True))
+            w.bind("<Leave>", lambda _e, tb=tab: self._set_tab_hover(tb, self._pointer_in(tb.wrap)))
+        tab.close.bind("<Button-1>", lambda _e, tb=tab: self._close_tab_click(tb))
+        tab.close.bind("<Enter>", lambda _e, tb=tab: self._set_close_hover(tb, True))
+        tab.close.bind("<Leave>", lambda _e, tb=tab: self._set_close_hover(tb, self._pointer_in(tb.close)))
 
-        self.text.tag_configure("curline")
-        self.text.tag_lower("curline")
+        self.tabs.append(tab)
+        if activate:
+            self._active = len(self.tabs) - 1
+            self._show_active()
+            self._style_all_tabs()
+            self._refresh_tab_header(tab)
+            self._redraw_gutter()
+            self._update_title()
+            self._update_status()
+        else:
+            self._style_tab(tab)
+        return tab
 
-        self.text.bind("<<Modified>>", self._on_modified)
-        self.text.bind("<KeyRelease>", self._on_cursor_move)
-        self.text.bind("<ButtonRelease-1>", self._on_cursor_move)
-        self.text.bind("<Configure>", lambda _e: self._schedule_gutter())
-        self.text.bind("<Control-MouseWheel>", self._on_ctrl_wheel)
-        self.text.bind("<Control-Button-4>", lambda _e: self._wheel_zoom(1))
-        self.text.bind("<Control-Button-5>", lambda _e: self._wheel_zoom(-1))
-        self.gutter.bind("<Button-1>", self._on_gutter_click)
+    def _pointer_in(self, widget) -> bool:
+        try:
+            w = self.root.winfo_containing(self.root.winfo_pointerx(), self.root.winfo_pointery())
+        except Exception:
+            return False
+        while w is not None:
+            if w is widget:
+                return True
+            w = getattr(w, "master", None)
+        return False
+
+    def _set_tab_hover(self, tab: Tab, flag: bool) -> None:
+        if tab is self.active_tab:
+            return
+        if tab.hover != flag:
+            tab.hover = flag
+            self._style_tab(tab)
+
+    def _set_close_hover(self, tab: Tab, flag: bool) -> None:
+        if tab.close_hover != flag:
+            tab.close_hover = flag
+            self._style_tab(tab)
+
+    def _style_tab(self, tab: Tab) -> None:
+        t = self.theme
+        active = tab is self.active_tab
+        if active:
+            bg, fg, strip = t["tab_active_bg"], t["tab_active_fg"], t["tab_accent"]
+        elif tab.hover:
+            bg, fg, strip = t["tab_hover_bg"], t["tab_fg"], t["tabbar_bg"]
+        else:
+            bg, fg, strip = t["tab_bg"], t["tab_fg"], t["tabbar_bg"]
+        tab.wrap.configure(bg=t["tabbar_bg"])
+        tab.tab_frame.configure(bg=bg)
+        tab.row.configure(bg=bg)
+        tab.strip.configure(bg=strip)
+        tab.lbl.configure(bg=bg, fg=fg)
+        if tab.close_hover:
+            cbg, cfg = t["tab_close_hover_bg"], t["tab_close_hover_fg"]
+        else:
+            cbg, cfg = bg, t["tab_close_fg"]
+        tab.close.configure(bg=cbg, fg=cfg)
+
+    def _style_all_tabs(self) -> None:
+        for tab in self.tabs:
+            self._style_tab(tab)
+
+    def _refresh_tab_header(self, tab: Tab) -> None:
+        try:
+            if tab.lbl.winfo_exists():
+                tab.lbl.configure(text=self._tab_label(tab))
+        except (AttributeError, tk.TclError):
+            pass
+
+    def _on_tab_click(self, tab: Tab) -> str:
+        try:
+            self.activate_tab(self.tabs.index(tab))
+        except ValueError:
+            pass
+        return "break"
+
+    def _close_tab_click(self, tab: Tab) -> str:
+        try:
+            self.close_tab(self.tabs.index(tab))
+        except ValueError:
+            pass
+        return "break"
+
+    def _show_active(self) -> None:
+        for tab in self.tabs:
+            tab.frame.pack_forget()
+        tab = self.active_tab
+        if tab is not None:
+            tab.frame.pack(fill="both", expand=True)
+            tab.text.focus_set()
+
+    def activate_tab(self, index: int) -> None:
+        if not (0 <= index < len(self.tabs)):
+            return
+        if index == self._active:
+            tab = self.active_tab
+            if tab is not None:
+                tab.text.focus_set()
+                self._update_title()
+            return
+        self._active = index
+        self._show_active()
+        self._style_all_tabs()
+        tab = self.active_tab
+        if tab is None:
+            return
+        self._on_cursor_move_tab(tab)
+        self._redraw_gutter()
+        self._update_title()
+
+    def cycle_tab(self, delta: int) -> None:
+        if len(self.tabs) < 2:
+            return
+        self.activate_tab((self._active + delta) % len(self.tabs))
+
+    def close_current_tab(self) -> None:
+        self.close_tab(self._active)
+
+    def close_tab(self, index: int | None = None) -> None:
+        if not self.tabs:
+            return
+        if index is None:
+            index = self._active
+        if not (0 <= index < len(self.tabs)):
+            return
+        tab = self.tabs[index]
+        if tab.dirty:
+            self.activate_tab(index)
+            if not self.confirm_discard():
+                return
+        if len(self.tabs) == 1:
+            if tab.path is None and not tab.dirty and tab.text.get("1.0", "end-1c") == "":
+                return
+            self.tabs.remove(tab)
+            self._active = -1
+            tab.frame.destroy()
+            tab.wrap.destroy()
+            self._new_tab(activate=True)
+            return
+        self.tabs.pop(index)
+        tab.frame.destroy()
+        tab.wrap.destroy()
+        if index < self._active:
+            self._active -= 1
+        elif index == self._active:
+            if self._active >= len(self.tabs):
+                self._active = len(self.tabs) - 1
+        self._show_active()
+        self._style_all_tabs()
+        tab_now = self.active_tab
+        if tab_now is not None:
+            self._on_cursor_move_tab(tab_now)
+            self._redraw_gutter()
+        self._update_title()
 
     def _bind_keys(self) -> None:
         r = self.root
@@ -308,6 +647,11 @@ class EditorApp:
             ("<Control-plus>", lambda: self.zoom(1)),
             ("<Control-minus>", lambda: self.zoom(-1)),
             ("<Control-Key-0>", self.zoom_reset),
+            ("<Control-w>", self.close_current_tab),
+            ("<Control-Tab>", lambda: self.cycle_tab(1)),
+            ("<Control-Shift-Tab>", lambda: self.cycle_tab(-1)),
+            ("<Control-Next>", lambda: self.cycle_tab(1)),
+            ("<Control-Prior>", lambda: self.cycle_tab(-1)),
         ]
         for seq, fn in pairs:
             r.bind(seq, self._wrap_key(fn))
@@ -347,27 +691,31 @@ class EditorApp:
             )
         for d in self._dividers:
             d.configure(bg=t["border"])
+        self.tabbar.configure(bg=t["tabbar_bg"])
         self.editor_frame.configure(bg=t["editor_bg"])
-        self.hbar_holder.configure(bg=t["editor_bg"])
-        self.text.configure(
-            bg=t["editor_bg"],
-            fg=t["editor_fg"],
-            insertbackground=t["caret"],
-            selectbackground=t["select_bg"],
-            selectforeground=t["select_fg"],
-            inactiveselectbackground=t["select_bg"],
-        )
-        self.text.tag_configure("curline", background=t["curline_bg"])
-        self.text.tag_lower("curline")
-        self.gutter.configure(bg=t["gutter_bg"])
-        for bar in (self.vbar, self.hbar):
-            bar.configure(
-                bg=t["scroll_bg"],
-                troughcolor=t["root_bg"],
-                activebackground=t["scroll_active"],
-                highlightbackground=t["root_bg"],
-                highlightcolor=t["root_bg"],
+        for tab in self.tabs:
+            tab.frame.configure(bg=t["editor_bg"])
+            tab.hbar_holder.configure(bg=t["editor_bg"])
+            tab.text.configure(
+                bg=t["editor_bg"],
+                fg=t["editor_fg"],
+                insertbackground=t["caret"],
+                selectbackground=t["select_bg"],
+                selectforeground=t["select_fg"],
+                inactiveselectbackground=t["select_bg"],
             )
+            tab.text.tag_configure("curline", background=t["curline_bg"])
+            tab.text.tag_lower("curline")
+            tab.gutter.configure(bg=t["gutter_bg"])
+            for bar in (tab.vbar, tab.hbar):
+                bar.configure(
+                    bg=t["scroll_bg"],
+                    troughcolor=t["root_bg"],
+                    activebackground=t["scroll_active"],
+                    highlightbackground=t["root_bg"],
+                    highlightcolor=t["root_bg"],
+                )
+        self._style_all_tabs()
         self.status.configure(bg=t["status_bg"])
         for lbl in (self.lbl_pos, self.lbl_chars, self.lbl_enc, self.lbl_eol, self.lbl_zoom):
             lbl.configure(bg=t["status_bg"], fg=t["status_fg"])
@@ -376,19 +724,34 @@ class EditorApp:
         self._schedule_gutter()
 
     # ------------------------------------------------------------------ 视图
+    def _on_yscroll_tab(self, tab: Tab, first, last) -> None:
+        tab.vbar.set(first, last)
+        if tab is self.active_tab:
+            self._schedule_gutter()
+
     def _on_yscroll(self, first, last) -> None:
-        self.vbar.set(first, last)
-        self._schedule_gutter()
+        tab = self.active_tab
+        if tab is not None:
+            self._on_yscroll_tab(tab, first, last)
+
+    def _on_cursor_move_tab(self, tab: Tab) -> None:
+        if tab is None:
+            return
+        txt = tab.text
+        txt.tag_remove("curline", "1.0", "end")
+        if tab is self.active_tab:
+            txt.tag_add("curline", "insert linestart", "insert lineend +1c")
+            self._update_status()
+            self._schedule_gutter()
 
     def _on_cursor_move(self, _event=None) -> None:
-        txt = self.text
-        txt.tag_remove("curline", "1.0", "end")
-        txt.tag_add("curline", "insert linestart", "insert lineend +1c")
-        self._update_status()
-        self._schedule_gutter()
+        self._on_cursor_move_tab(self.active_tab)
 
     def _update_status(self) -> None:
-        txt = self.text
+        tab = self.active_tab
+        if tab is None:
+            return
+        txt = tab.text
         line, col = txt.index("insert").split(".")
         self.lbl_pos.configure(text=f"行 {line}，列 {int(col) + 1}")
         try:
@@ -398,8 +761,8 @@ class EditorApp:
         except Exception:
             count = len(txt.get("1.0", "end-1c"))
         self.lbl_chars.configure(text=f"字符 {count}")
-        self.lbl_enc.configure(text=textio.label_for(self.encoding))
-        self.lbl_eol.configure(text=textio.eol_label(self.eol))
+        self.lbl_enc.configure(text=textio.label_for(tab.encoding))
+        self.lbl_eol.configure(text=textio.eol_label(tab.eol))
         size = int(self.editor_font.cget("size"))
         zoom = round(size / max(1, self.base_font_size) * 100)
         self.lbl_zoom.configure(text=f"{zoom}%")
@@ -416,7 +779,10 @@ class EditorApp:
         self._gutter_after = None
         if not self.show_line_numbers:
             return
-        g, txt, t = self.gutter, self.text, self.theme
+        tab = self.active_tab
+        if tab is None:
+            return
+        g, txt, t = tab.gutter, tab.text, self.theme
         g.delete("all")
         try:
             total = int(txt.index("end-1c").split(".")[0])
@@ -442,71 +808,155 @@ class EditorApp:
             g.create_text(width - 13, y, anchor="ne", text=number, fill=color, font=self.editor_font)
             i = txt.index(f"{i} +1 line")
 
-    def _on_gutter_click(self, event) -> str:
-        idx = self.text.index(f"@0,{event.y}")
-        self.text.mark_set("insert", idx)
-        self.text.see(idx)
-        self.text.focus_set()
-        self._on_cursor_move()
+    def _on_gutter_click_tab(self, tab: Tab, event) -> str:
+        txt = tab.text
+        idx = txt.index(f"@0,{event.y}")
+        txt.mark_set("insert", idx)
+        txt.see(idx)
+        txt.focus_set()
+        self._on_cursor_move_tab(tab)
         return "break"
 
-    def _on_modified(self, _event=None) -> None:
+    def _on_gutter_click(self, event) -> str:
+        tab = self.active_tab
+        if tab is not None:
+            return self._on_gutter_click_tab(tab, event)
+        return "break"
+
+    def _on_modified_tab(self, tab: Tab) -> None:
         try:
-            state = bool(self.text.edit_modified())
+            state = bool(tab.text.edit_modified())
         except tk.TclError:
             return
-        if state != self.dirty:
-            self.dirty = state
-            self._update_title()
-        self._schedule_gutter()
+        if state != tab.dirty:
+            tab.dirty = state
+            self._refresh_tab_header(tab)
+            if tab is self.active_tab:
+                self._update_title()
+        if tab is self.active_tab:
+            self._schedule_gutter()
+
+    def _on_modified(self, _event=None) -> None:
+        tab = self.active_tab
+        if tab is not None:
+            self._on_modified_tab(tab)
 
     def _update_title(self) -> None:
-        name = self.current_path.name if self.current_path else "未命名"
-        self.root.title(f"{'● ' if self.dirty else ''}{name} — {APP_NAME}")
+        tab = self.active_tab
+        if tab is None:
+            self.root.title(APP_NAME)
+            return
+        name = self._tab_name(tab)
+        self.root.title(f"{'● ' if tab.dirty else ''}{name} — {APP_NAME}")
 
     # ------------------------------------------------------------------ 文件
-    def _set_content(self, text: str, path=None, encoding: str = "utf-8", eol: str = "\n") -> None:
-        self.text.delete("1.0", "end")
-        if text:
-            self.text.insert("1.0", text)
-        self.text.edit_reset()
-        self.text.edit_modified(False)
+    def _index_of(self, tab: Tab) -> int:
         try:
-            self.text.tag_remove("sel", "1.0", "end")
+            return self.tabs.index(tab)
+        except ValueError:
+            return -1
+
+    def _find_tab_by_path(self, path: Path) -> Tab | None:
+        try:
+            target = os.path.normcase(os.path.abspath(str(path)))
+        except Exception:
+            target = str(path)
+        for tab in self.tabs:
+            if tab.path is None:
+                continue
+            try:
+                cur = os.path.normcase(os.path.abspath(str(tab.path)))
+            except Exception:
+                cur = str(tab.path)
+            if cur == target:
+                return tab
+        return None
+
+    def _active_is_pristine_blank(self) -> bool:
+        tab = self.active_tab
+        return (
+            tab is not None
+            and tab.path is None
+            and not tab.dirty
+            and tab.text.get("1.0", "end-1c") == ""
+        )
+
+    def _set_tab_content(
+        self, tab: Tab, text: str, path=None, encoding: str = "utf-8", eol: str = "\n"
+    ) -> None:
+        txt = tab.text
+        txt.delete("1.0", "end")
+        if text:
+            txt.insert("1.0", text)
+        txt.edit_reset()
+        txt.edit_modified(False)
+        try:
+            txt.tag_remove("sel", "1.0", "end")
         except tk.TclError:
             pass
-        self.text.mark_set("insert", "1.0")
-        self.text.see("1.0")
-        self.vbar.set(0.0, 1.0)
-        self.current_path = Path(path) if path else None
-        self.encoding = encoding
-        self.eol = eol
-        self.dirty = False
-        self._update_title()
+        txt.tag_remove("curline", "1.0", "end")
+        txt.mark_set("insert", "1.0")
+        txt.see("1.0")
+        tab.vbar.set(0.0, 1.0)
+        tab.hbar.set(0.0, 1.0)
+        tab.path = Path(path) if path else None
+        tab.encoding = encoding
+        tab.eol = eol
+        tab.dirty = False
+        if tab.path is None and not tab.title:
+            tab.title = "未命名"
         self._last_term = ""
-        self._on_cursor_move()
+        self._refresh_tab_header(tab)
+        if tab is self.active_tab:
+            self._update_title()
+            self._update_status()
+            self._on_cursor_move_tab(tab)
+
+    def _set_content(self, text: str, path=None, encoding: str = "utf-8", eol: str = "\n") -> None:
+        tab = self.active_tab
+        if tab is None:
+            tab = self._new_tab(activate=True)
+        if path is None:
+            tab.title = "未命名"
+        self._set_tab_content(tab, text, path, encoding, eol)
+        self._refresh_tab_header(tab)
+        self._update_title()
 
     def new_file(self) -> None:
-        if not self.confirm_discard():
-            return
-        self._set_content("")
+        self._new_tab(activate=True)
         self.text.focus_set()
 
     def open_dialog(self) -> None:
-        path = filedialog.askopenfilename(
+        paths = filedialog.askopenfilenames(
             parent=self.root,
             title="打开文本文件",
             initialdir=self._last_dir,
             filetypes=FILE_TYPES,
         )
-        if not path:
+        if not paths:
             return
-        if not self.confirm_discard():
-            return
-        self.load_path(path)
+        if isinstance(paths, str):
+            paths = [paths]
+        self.open_paths(list(paths))
 
-    def load_path(self, path) -> bool:
+    def open_paths(self, paths) -> None:
+        first_tab: Tab | None = None
+        for path in paths:
+            if self.load_path(path) and first_tab is None:
+                first_tab = self.active_tab
+        if first_tab is not None:
+            idx = self._index_of(first_tab)
+            if idx >= 0:
+                self.activate_tab(idx)
+
+    def load_path(self, path, new_tab: bool = True) -> bool:
         p = Path(path)
+        existing = self._find_tab_by_path(p)
+        if existing is not None:
+            idx = self._index_of(existing)
+            if idx >= 0:
+                self.activate_tab(idx)
+            return True
         try:
             text, enc, eol, binary = textio.read_text(p)
         except OSError as exc:
@@ -520,59 +970,95 @@ class EditorApp:
             )
             if not proceed:
                 return False
-        self._set_content(text, p, enc, eol)
+        if new_tab:
+            if self._active_is_pristine_blank():
+                tab = self.active_tab
+            else:
+                tab = self._new_tab(activate=True)
+        else:
+            tab = self.active_tab
+            if tab is None:
+                tab = self._new_tab(activate=True)
+        self._set_tab_content(tab, text, p, enc, eol)
+        if tab is not self.active_tab:
+            idx = self._index_of(tab)
+            if idx >= 0:
+                self.activate_tab(idx)
         self._last_dir = str(p.parent)
         self._remember(p)
         return True
 
     def save(self) -> bool:
-        if self.current_path is None:
+        tab = self.active_tab
+        if tab is None:
+            return False
+        if tab.path is None:
             return self.save_as()
-        return self._write(self.current_path, self.encoding, self.eol)
+        return self._write_tab(tab, tab.path, tab.encoding, tab.eol)
 
     def save_as(self) -> bool:
-        initial_name = self.current_path.name if self.current_path else "未命名.txt"
+        tab = self.active_tab
+        if tab is None:
+            return False
+        if tab.path is not None:
+            initial_name = tab.path.name
+            initial_dir = str(tab.path.parent)
+        else:
+            initial_name = f"{tab.title}.txt" if tab.title else "未命名.txt"
+            initial_dir = self._last_dir
         path = filedialog.asksaveasfilename(
             parent=self.root,
             title="另存为",
-            initialdir=str(self.current_path.parent) if self.current_path else self._last_dir,
+            initialdir=initial_dir,
             initialfile=initial_name,
             defaultextension="",
             filetypes=FILE_TYPES,
         )
         if not path:
             return False
-        options = ask_save_options(self.root, self.theme, self.encoding, self.eol, self.ui_font)
+        options = ask_save_options(self.root, self.theme, tab.encoding, tab.eol, self.ui_font)
         if options is None:
             return False
         enc, eol = options
-        ok = self._write(Path(path), enc, eol)
+        target = Path(path)
+        ok = self._write_tab(tab, target, enc, eol)
         if ok:
-            self.current_path = Path(path)
-            self.encoding = enc
-            self.eol = eol
-            self._last_dir = str(Path(path).parent)
-            self._remember(Path(path))
-            self._update_title()
-            self._update_status()
+            tab.path = target
+            tab.encoding = enc
+            tab.eol = eol
+            self._last_dir = str(target.parent)
+            self._refresh_tab_header(tab)
+            if tab is self.active_tab:
+                self._update_title()
+                self._update_status()
+            self._remember(target)
         return ok
 
-    def _write(self, path: Path, enc: str, eol: str) -> bool:
+    def _write_tab(self, tab: Tab, path: Path, enc: str, eol: str) -> bool:
         try:
-            textio.write_text(path, self.text.get("1.0", "end-1c"), enc, eol)
+            textio.write_text(path, tab.text.get("1.0", "end-1c"), enc, eol)
         except OSError as exc:
             messagebox.showerror(APP_NAME, f"保存失败：\n{path}\n\n{exc}", parent=self.root)
             return False
-        self.text.edit_modified(False)
-        self.dirty = False
-        self._update_title()
-        self._update_status()
+        tab.text.edit_modified(False)
+        tab.dirty = False
+        self._refresh_tab_header(tab)
+        if tab is self.active_tab:
+            self._update_title()
+            self._update_status()
         return True
 
+    def _write(self, path: Path, enc: str, eol: str) -> bool:
+        tab = self.active_tab
+        if tab is None:
+            return False
+        return self._write_tab(tab, Path(path), enc, eol)
+
     def confirm_discard(self) -> bool:
-        if not self.dirty:
+        tab = self.active_tab
+        if tab is None or not tab.dirty:
             return True
-        name = self.current_path.name if self.current_path else "未命名"
+        name = self._tab_name(tab)
         answer = messagebox.askyesnocancel(
             APP_NAME,
             f"“{name}”有尚未保存的修改，要先保存吗？",
@@ -605,8 +1091,6 @@ class EditorApp:
         m.add_command(label="清空记录", command=self._clear_recent)
 
     def _open_recent(self, path: str) -> None:
-        if not self.confirm_discard():
-            return
         if not Path(path).is_file():
             messagebox.showwarning(APP_NAME, f"文件已不存在：\n{path}", parent=self.root)
             self.cfg["recent"] = [p for p in self.cfg.get("recent", []) if p != path]
@@ -747,17 +1231,21 @@ class EditorApp:
     def toggle_wrap(self) -> None:
         self.wrap = not self.wrap
         self.var_wrap.set(self.wrap)
-        self.text.configure(wrap="word" if self.wrap else "none")
+        for tab in self.tabs:
+            tab.text.configure(wrap="word" if self.wrap else "none")
         self._schedule_gutter()
 
     def toggle_line_numbers(self) -> None:
         self.show_line_numbers = not self.show_line_numbers
         self.var_ln.set(self.show_line_numbers)
+        for tab in self.tabs:
+            if self.show_line_numbers:
+                if not tab.gutter.winfo_manager():
+                    tab.gutter.pack(side="left", fill="y", before=tab.text)
+            else:
+                tab.gutter.pack_forget()
         if self.show_line_numbers:
-            self.gutter.pack(side="left", fill="y", before=self.text)
             self._redraw_gutter()
-        else:
-            self.gutter.pack_forget()
 
     def toggle_theme(self) -> None:
         self.dark = not self.dark
@@ -815,8 +1303,15 @@ class EditorApp:
             pass
 
     def on_close(self) -> None:
-        if not self.confirm_discard():
-            return
+        for tab in list(self.tabs):
+            if not tab.dirty:
+                continue
+            idx = self._index_of(tab)
+            if idx < 0:
+                continue
+            self.activate_tab(idx)
+            if not self.confirm_discard():
+                return
         self._save_settings()
         self.root.destroy()
 
@@ -864,12 +1359,11 @@ def main(argv: list[str] | None = None) -> None:
 
     root.report_callback_exception = report
 
-    initial = None
+    initial: list[str] = []
     for arg in args:
         candidate = Path(arg).expanduser()
         if candidate.is_file():
-            initial = str(candidate)
-            break
+            initial.append(str(candidate))
 
-    EditorApp(root, initial)
+    EditorApp(root, initial or None)
     root.mainloop()

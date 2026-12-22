@@ -167,6 +167,89 @@ def main() -> int:
     assert any(Path(p) == bom_file for p in app.cfg["recent"]), app.cfg["recent"]
     print("[ok] 最近打开记录正常：", [Path(p).name for p in app.cfg["recent"]])
 
+    # 多选项卡
+    app._set_content("")
+    assert len(app.tabs) == 1
+    f2 = tmp / "second.txt"
+    f2.write_text("second content\n", "utf-8")
+    f3 = tmp / "third.txt"
+    f3.write_text("third content\n", "utf-8")
+    assert app.load_path(f2) is True
+    pump(root)
+    assert len(app.tabs) == 1 and app.current_path == f2
+    assert "second.txt" in app.tabs[0].lbl.cget("text")
+    assert app.load_path(f3) is True
+    pump(root)
+    assert len(app.tabs) == 2, len(app.tabs)
+    assert app.current_path == f3
+    assert [t.path for t in app.tabs] == [f2, f3]
+    assert "third content" in app.text.get("1.0", "end-1c")
+    assert app.tabs[1].lbl.cget("text") == "third.txt"
+    assert str(app.tabs[1].strip.cget("bg")).lower() == app.theme["tab_accent"].lower()
+    # 重复打开同一文件只切换，不新增选项卡
+    assert app.load_path(f2) is True
+    pump(root)
+    assert len(app.tabs) == 2 and app.current_path == f2
+    assert "second content" in app.text.get("1.0", "end-1c")
+    # 各标签独立脏状态
+    app.text.insert("end", "edited\n")
+    pump(root)
+    assert app.dirty and app.tabs[0].dirty and not app.tabs[1].dirty
+    assert app.tabs[0].lbl.cget("text").startswith("● ")
+    assert not app.tabs[1].lbl.cget("text").startswith("●")
+    app.activate_tab(1)
+    pump(root)
+    assert app.current_path == f3 and not app.dirty
+    assert app.root.title() == "third.txt — WBText", app.root.title()
+    # 切回并保存只影响当前标签
+    app.activate_tab(0)
+    pump(root)
+    assert app.dirty and app.save() is True
+    pump(root)
+    assert f2.read_text("utf-8") == "second content\nedited\n"
+    assert not app.dirty and not app.tabs[0].dirty
+    assert f3.read_text("utf-8") == "third content\n"
+    # 新建标签
+    before = len(app.tabs)
+    app.new_file()
+    pump(root)
+    assert len(app.tabs) == before + 1
+    assert app.current_path is None and app.text.get("1.0", "end-1c") == ""
+    assert app.tabs[-1].lbl.cget("text").startswith("未命名")
+    # 关闭未保存标签：取消与放弃
+    app.text.insert("1.0", "temp text")
+    app.text.edit_modified(True)
+    app.dirty = True
+    pump(root)
+    from unittest import mock
+
+    with mock.patch("WBText.app.messagebox.askyesnocancel", return_value=None):
+        app.close_tab()
+    assert len(app.tabs) == before + 1
+    with mock.patch("WBText.app.messagebox.askyesnocancel", return_value=False):
+        app.close_tab()
+    pump(root)
+    assert len(app.tabs) == before
+    # 切换循环
+    app.activate_tab(0)
+    pump(root)
+    app.cycle_tab(1)
+    pump(root)
+    assert app.current_path == f3
+    app.cycle_tab(1)
+    pump(root)
+    assert app.current_path == f2
+    app.cycle_tab(-1)
+    pump(root)
+    assert app.current_path == f3
+    # 关闭全部后保留一个空白标签
+    app.close_tab(1)
+    pump(root)
+    app.close_tab(0)
+    pump(root)
+    assert len(app.tabs) == 1 and app.current_path is None
+    print("[ok] 多选项卡：打开多文件、切换、独立脏标记、新建与关闭正常")
+
     app.dirty = False
     app._save_settings()
     app.on_close()
